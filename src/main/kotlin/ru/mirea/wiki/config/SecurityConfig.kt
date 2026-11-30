@@ -33,6 +33,9 @@ class SecurityConfig(private val jwtService: JwtService) {
             .sessionManagement { it.sessionCreationPolicy(SessionCreationPolicy.STATELESS) }
             .authorizeHttpRequests {
                 it.requestMatchers(
+                    "/",             // Главная страница
+                    "/index.html",   // Сам файл
+                    "/static/**",    // Статика
                     "/api/auth/login",
                     "/api/auth/register",
                     "/swagger-ui.html",

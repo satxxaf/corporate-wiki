@@ -1,0 +1,1016 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Corporate Wiki</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.0/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.0.9/dist/purify.min.js"></script>
+
+  <style>
+    body { background: #f1f5f9; }
+    .md { line-height: 1.7; word-wrap: break-word; overflow-wrap: anywhere; }
+    .md h1 { font-size: 1.6rem; font-weight: 700; margin: 1.2rem 0 .6rem; }
+    .md h2 { font-size: 1.3rem; font-weight: 700; margin: 1.1rem 0 .5rem; }
+    .md h3 { font-size: 1.1rem; font-weight: 600; margin: 1rem 0 .4rem; }
+    .md p { margin: .6rem 0; }
+    .md ul { list-style: disc; padding-left: 1.5rem; margin: .6rem 0; }
+    .md ol { list-style: decimal; padding-left: 1.5rem; margin: .6rem 0; }
+    .md code { background: #e2e8f0; padding: .1rem .35rem; border-radius: .3rem; font-size: .9em; }
+    .md pre { background: #0f172a; color: #e2e8f0; padding: .8rem 1rem; border-radius: .6rem; overflow-x: auto; margin: .8rem 0; }
+    .md pre code { background: transparent; padding: 0; color: inherit; }
+    .md blockquote { border-left: 4px solid #94a3b8; padding-left: .8rem; color: #475569; margin: .8rem 0; }
+    .md table { border-collapse: collapse; display: block; overflow-x: auto; }
+    .md th, .md td { border: 1px solid #cbd5e1; padding: .3rem .6rem; }
+    .md a { color: #4f46e5; text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useMemo, useCallback, createContext, useContext } = React;
+
+    /* Настройки и API-слой */
+
+    // Адрес бэкенда (Spring Boot). Разрешённые CORS-источники на сервере: localhost:3000 и localhost:5173
+    const API_BASE = 'http://localhost:8080';
+    const TOKEN_KEY = 'wiki_token';
+    const USER_KEY = 'wiki_user';
+
+    class ApiError extends Error {
+      constructor(status, message, details) {
+        super(message);
+        this.status = status;
+        this.details = details;
+      }
+    }
+
+    const getToken = () => localStorage.getItem(TOKEN_KEY);
+    const clearSession = () => {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+    };
+
+    async function api(path, { method = 'GET', body, auth = true } = {}) {
+      const headers = {};
+      if (body !== undefined) headers['Content-Type'] = 'application/json';
+      const token = getToken();
+      if (auth && token) headers['Authorization'] = 'Bearer ' + token;
+
+      let res;
+      try {
+        res = await fetch(API_BASE + path, {
+          method,
+          headers,
+          body: body !== undefined ? JSON.stringify(body) : undefined,
+        });
+      } catch (e) {
+        throw new ApiError(0, 'Сервер недоступен или запрос заблокирован (проверьте, что бэкенд запущен на ' + API_BASE + ' и страница открыта с http://localhost:3000)');
+      }
+
+      // 401: токен отсутствует, просрочен или подделан -> чистим токен и уходим на экран логина
+      if (res.status === 401 && auth) {
+        clearSession();
+        window.dispatchEvent(new Event('wiki-unauthorized'));
+        throw new ApiError(401, 'Сессия истекла. Войдите снова');
+      }
+      if (res.status === 204) return null;
+
+      let data = null;
+      try { data = await res.json(); } catch (e) { /* пустое тело */ }
+      if (!res.ok) {
+        throw new ApiError(res.status, (data && data.message) || ('Ошибка сервера (' + res.status + ')'), data && data.details);
+      }
+      return data;
+    }
+
+    /* Контексты */
+
+    const AuthContext = createContext(null);
+    const FlashContext = createContext(() => {});
+    const RefContext = createContext({ categories: [], tags: [], reload: () => {} });
+    const useAuth = () => useContext(AuthContext);
+    const useFlash = () => useContext(FlashContext);
+    const useRef_ = () => useContext(RefContext);
+
+    /* Утилиты и стили */
+
+    const fmt = (iso) => (iso ? new Date(iso).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) : '');
+    const parseTags = (s) => Array.from(new Set(s.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean)));
+    const go = (hash) => { location.hash = hash; };
+
+    const btn = 'inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 text-sm font-medium transition disabled:opacity-50 disabled:cursor-not-allowed';
+    const btnPrimary = btn + ' bg-indigo-600 text-white hover:bg-indigo-700';
+    const btnGhost = btn + ' border border-slate-300 bg-white text-slate-700 hover:bg-slate-50';
+    const btnDanger = btn + ' bg-red-600 text-white hover:bg-red-700';
+    const inputCls = 'w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-400';
+    const card = 'bg-white rounded-xl border border-slate-200 shadow-sm';
+
+    const STATUS = {
+      PUBLISHED: { label: 'Опубликована', cls: 'bg-green-100 text-green-800' },
+      DRAFT: { label: 'Черновик', cls: 'bg-yellow-100 text-yellow-800' },
+      ARCHIVED: { label: 'Архив', cls: 'bg-slate-200 text-slate-700' },
+    };
+
+    function Markdown({ text }) {
+      const html = useMemo(() => {
+        if (!window.marked || !window.DOMPurify) return null;
+        return DOMPurify.sanitize(marked.parse(text || ''));
+      }, [text]);
+      if (html === null) return <pre className="whitespace-pre-wrap text-sm">{text}</pre>;
+      return <div className="md" dangerouslySetInnerHTML={{ __html: html }} />;
+    }
+
+    const Spinner = () => (
+      <div className="flex justify-center py-10">
+        <div className="h-8 w-8 animate-spin rounded-full border-4 border-indigo-200 border-t-indigo-600" />
+      </div>
+    );
+
+    const ErrorBox = ({ children }) => (
+      <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{children}</div>
+    );
+
+    const Field = ({ label, error, children }) => (
+      <label className="block">
+        <span className="mb-1 block text-sm font-medium text-slate-700">{label}</span>
+        {children}
+        {error && <span className="mt-1 block text-xs text-red-600">{error}</span>}
+      </label>
+    );
+
+    const StatusBadge = ({ status }) => {
+      const s = STATUS[status] || { label: status, cls: 'bg-slate-100 text-slate-700' };
+      return <span className={'rounded-full px-2 py-0.5 text-xs font-medium ' + s.cls}>{s.label}</span>;
+    };
+
+    const TagChip = ({ name, active, onClick }) => (
+      <span
+        onClick={onClick}
+        className={'inline-block rounded-full px-2.5 py-0.5 text-xs font-medium ' +
+          (active ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-700') +
+          (onClick ? ' cursor-pointer hover:bg-indigo-100 hover:text-indigo-800' : '')}
+      >
+        #{name}
+      </span>
+    );
+
+    /* ================= Шапка с бургер-меню ================= */
+
+    function Header({ routeKey }) {
+      const { user, logout, isEditor, isAdmin } = useAuth();
+      const [open, setOpen] = useState(false);
+      useEffect(() => setOpen(false), [routeKey]);
+
+      const links = [{ href: '#/articles', label: 'Статьи' }];
+      if (isEditor) links.push({ href: '#/articles/new', label: 'Создать статью' });
+      links.push({ href: '#/profile', label: 'Профиль' });
+      if (isAdmin) links.push({ href: '#/admin', label: 'Администрирование' });
+
+      return (
+        <header className="sticky top-0 z-20 bg-slate-900 text-white">
+          <div className="mx-auto flex h-14 max-w-6xl items-center justify-between px-4">
+            <a href="#/articles" className="text-lg font-bold">📚 Corporate Wiki</a>
+
+            <nav className="hidden items-center gap-1 md:flex">
+              {links.map((l) => (
+                <a key={l.href} href={l.href} className="rounded-lg px-3 py-2 text-sm hover:bg-slate-700">{l.label}</a>
+              ))}
+              <span className="mx-2 text-sm text-slate-300">{user.login}</span>
+              <button onClick={logout} className="rounded-lg bg-slate-700 px-3 py-2 text-sm hover:bg-slate-600">Выйти</button>
+            </nav>
+
+            <button
+              className="rounded-lg p-2 hover:bg-slate-700 md:hidden"
+              aria-label="Открыть меню"
+              onClick={() => setOpen(!open)}
+            >
+              <svg className="h-6 w-6" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24">
+                {open
+                  ? <path strokeLinecap="round" d="M6 6l12 12M6 18L18 6" />
+                  : <path strokeLinecap="round" d="M4 6h16M4 12h16M4 18h16" />}
+              </svg>
+            </button>
+          </div>
+
+          {open && (
+            <div className="flex flex-col border-t border-slate-700 px-4 py-2 md:hidden">
+              {links.map((l) => (
+                <a key={l.href} href={l.href} className="rounded-lg px-3 py-3 text-sm hover:bg-slate-700">{l.label}</a>
+              ))}
+              <div className="mt-1 flex items-center justify-between border-t border-slate-700 px-3 py-3 text-sm">
+                <span className="text-slate-300">{user.login}</span>
+                <button onClick={logout} className="rounded-lg bg-slate-700 px-3 py-2 hover:bg-slate-600">Выйти</button>
+              </div>
+            </div>
+          )}
+        </header>
+      );
+    }
+
+    /* Экран: Вход */
+
+    function LoginPage({ onLogin }) {
+      const [login, setLogin] = useState('');
+      const [password, setPassword] = useState('');
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+
+      const submit = async (e) => {
+        e.preventDefault();
+        setError('');
+        if (!login.trim() || !password) { setError('Введите логин и пароль'); return; }
+        setLoading(true);
+        try {
+          const data = await api('/api/auth/login', { method: 'POST', body: { login: login.trim(), password }, auth: false });
+          onLogin(data);
+          go('#/articles');
+        } catch (err) {
+          setError(err.message);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="flex min-h-screen items-center justify-center px-4">
+          <form onSubmit={submit} className={card + ' w-full max-w-sm space-y-4 p-6'}>
+            <div className="text-center">
+              <div className="text-4xl">📚</div>
+              <h1 className="mt-2 text-xl font-bold text-slate-900">Corporate Wiki</h1>
+              <p className="text-sm text-slate-500">Вход в базу знаний</p>
+            </div>
+            {error && <ErrorBox>{error}</ErrorBox>}
+            <Field label="Логин">
+              <input className={inputCls} value={login} onChange={(e) => setLogin(e.target.value)} autoComplete="username" autoFocus />
+            </Field>
+            <Field label="Пароль">
+              <input className={inputCls} type="password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+            </Field>
+            <button className={btnPrimary + ' w-full'} disabled={loading}>{loading ? 'Входим…' : 'Войти'}</button>
+            <p className="text-center text-sm text-slate-500">
+              Нет аккаунта? <a href="#/register" className="text-indigo-600 hover:underline">Зарегистрироваться</a>
+            </p>
+          </form>
+        </div>
+      );
+    }
+
+    /* Экран: Регистрация */
+
+    function RegisterPage() {
+      const flash = useFlash();
+      const [f, setF] = useState({ login: '', email: '', password: '', lastName: '', firstName: '', middleName: '' });
+      const [errors, setErrors] = useState({});
+      const [error, setError] = useState('');
+      const [loading, setLoading] = useState(false);
+      const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+
+      const submit = async (e) => {
+        e.preventDefault();
+        setError(''); setErrors({});
+        const local = {};
+        if (f.login.trim().length < 3) local.login = 'Логин: от 3 символов';
+        if (!/^\S+@\S+\.\S+$/.test(f.email)) local.email = 'Некорректный email';
+        if (f.password.length < 6) local.password = 'Пароль: от 6 символов';
+        if (!f.lastName.trim()) local.lastName = 'Укажите фамилию';
+        if (!f.firstName.trim()) local.firstName = 'Укажите имя';
+        if (Object.keys(local).length) { setErrors(local); return; }
+        setLoading(true);
+        try {
+          await api('/api/auth/register', {
+            method: 'POST', auth: false,
+            body: { ...f, login: f.login.trim(), email: f.email.trim(), middleName: f.middleName.trim() || null },
+          });
+          flash('ok', 'Аккаунт создан. Теперь войдите.');
+          go('#/login');
+        } catch (err) {
+          setError(err.message);
+          if (err.details) setErrors(err.details);
+        } finally {
+          setLoading(false);
+        }
+      };
+
+      return (
+        <div className="flex min-h-screen items-center justify-center px-4 py-8">
+          <form onSubmit={submit} className={card + ' w-full max-w-md space-y-4 p-6'}>
+            <h1 className="text-xl font-bold text-slate-900">Регистрация</h1>
+            {error && <ErrorBox>{error}</ErrorBox>}
+            <Field label="Логин" error={errors.login}><input className={inputCls} value={f.login} onChange={set('login')} /></Field>
+            <Field label="Email" error={errors.email}><input className={inputCls} type="email" value={f.email} onChange={set('email')} /></Field>
+            <Field label="Пароль" error={errors.password}><input className={inputCls} type="password" value={f.password} onChange={set('password')} /></Field>
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <Field label="Фамилия" error={errors.lastName}><input className={inputCls} value={f.lastName} onChange={set('lastName')} /></Field>
+              <Field label="Имя" error={errors.firstName}><input className={inputCls} value={f.firstName} onChange={set('firstName')} /></Field>
+            </div>
+            <Field label="Отчество (необязательно)"><input className={inputCls} value={f.middleName} onChange={set('middleName')} /></Field>
+            <button className={btnPrimary + ' w-full'} disabled={loading}>{loading ? 'Создаём…' : 'Создать аккаунт'}</button>
+            <p className="text-center text-sm text-slate-500">
+              Уже есть аккаунт? <a href="#/login" className="text-indigo-600 hover:underline">Войти</a>
+            </p>
+          </form>
+        </div>
+      );
+    }
+
+    /* Экран: Список статей */
+
+    function Pagination({ page, totalPages, onChange }) {
+      if (totalPages <= 1) return null;
+      const start = Math.max(0, Math.min(page - 2, totalPages - 5));
+      const pages = [];
+      for (let i = start; i < Math.min(totalPages, start + 5); i++) pages.push(i);
+      return (
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+          <button className={btnGhost} disabled={page === 0} onClick={() => onChange(page - 1)}>← Назад</button>
+          {pages.map((p) => (
+            <button key={p} onClick={() => onChange(p)}
+              className={btn + ' min-w-[2.5rem] ' + (p === page ? 'bg-indigo-600 text-white' : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50')}>
+              {p + 1}
+            </button>
+          ))}
+          <button className={btnGhost} disabled={page >= totalPages - 1} onClick={() => onChange(page + 1)}>Вперёд →</button>
+        </div>
+      );
+    }
+
+    function ArticleList() {
+      const { categories, tags } = useRef_();
+      const { isEditor } = useAuth();
+      const [qInput, setQInput] = useState('');
+      const [q, setQ] = useState('');
+      const [category, setCategory] = useState('');
+      const [selTags, setSelTags] = useState([]);
+      const [page, setPage] = useState(0);
+      const [size] = useState(9);
+      const [data, setData] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [error, setError] = useState('');
+      const [filtersOpen, setFiltersOpen] = useState(false);
+
+      useEffect(() => {
+        let alive = true;
+        setLoading(true); setError('');
+        const p = new URLSearchParams();
+        if (q) p.set('q', q);
+        if (category) p.set('category', category);
+        if (selTags.length) p.set('tags', selTags.join(','));
+        p.set('page', page);
+        p.set('size', size);
+        api('/api/articles?' + p.toString())
+          .then((d) => { if (alive) setData(d); })
+          .catch((e) => { if (alive) setError(e.message); })
+          .finally(() => { if (alive) setLoading(false); });
+        return () => { alive = false; };
+      }, [q, category, selTags, page, size]);
+
+      const catName = (id) => { const c = categories.find((x) => x.id === id); return c ? c.name : 'Категория #' + id; };
+      const toggleTag = (name) => {
+        setPage(0);
+        setSelTags(selTags.includes(name) ? selTags.filter((t) => t !== name) : [...selTags, name]);
+      };
+      const applySearch = (e) => { e.preventDefault(); setPage(0); setQ(qInput.trim()); };
+      const reset = () => { setQInput(''); setQ(''); setCategory(''); setSelTags([]); setPage(0); };
+      const excerpt = (t) => (t || '').replace(/[#*`>_\[\]()!-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+      const hasFilters = q || category || selTags.length;
+
+      return (
+        <div>
+          <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <h1 className="text-2xl font-bold text-slate-900">Статьи</h1>
+            {isEditor && <a href="#/articles/new" className={btnPrimary + ' w-full sm:w-auto'}>+ Создать статью</a>}
+          </div>
+
+          <div className={card + ' mb-6 p-4'}>
+            <form onSubmit={applySearch} className="flex flex-col gap-2 sm:flex-row">
+              <input className={inputCls} placeholder="Поиск по заголовку…" value={qInput} onChange={(e) => setQInput(e.target.value)} />
+              <div className="flex gap-2">
+                <button className={btnPrimary + ' flex-1 sm:flex-none'}>Найти</button>
+                <button type="button" className={btnGhost + ' md:hidden'} onClick={() => setFiltersOpen(!filtersOpen)}>Фильтры</button>
+              </div>
+            </form>
+
+            <div className={(filtersOpen ? 'block' : 'hidden') + ' mt-4 space-y-4 md:block'}>
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+                <Field label="Категория">
+                  <select className={inputCls} value={category} onChange={(e) => { setPage(0); setCategory(e.target.value); }}>
+                    <option value="">Все категории</option>
+                    {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </Field>
+                <div className="md:col-span-2">
+                  <span className="mb-1 block text-sm font-medium text-slate-700">Теги (статья должна содержать все выбранные)</span>
+                  <div className="flex flex-wrap gap-2">
+                    {tags.length === 0 && <span className="text-sm text-slate-400">Тегов пока нет</span>}
+                    {tags.map((t) => <TagChip key={t.id} name={t.name} active={selTags.includes(t.name)} onClick={() => toggleTag(t.name)} />)}
+                  </div>
+                </div>
+              </div>
+              {hasFilters && <button className="text-sm text-indigo-600 hover:underline" onClick={reset}>Сбросить фильтры</button>}
+            </div>
+          </div>
+
+          {error && <ErrorBox>{error}</ErrorBox>}
+          {loading && <Spinner />}
+
+          {!loading && data && (
+            <>
+              <p className="mb-3 text-sm text-slate-500">Найдено: {data.totalElements}</p>
+              {data.content.length === 0 ? (
+                <div className={card + ' p-8 text-center text-slate-500'}>По вашему запросу ничего не найдено</div>
+              ) : (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+                  {data.content.map((a) => (
+                    <a key={a.id} href={'#/articles/' + a.id} className={card + ' flex flex-col p-4 transition hover:shadow-md'}>
+                      <div className="mb-2 flex items-start justify-between gap-2">
+                        <h2 className="break-words text-lg font-semibold text-slate-900">{a.title}</h2>
+                        <StatusBadge status={a.status} />
+                      </div>
+                      <p className="mb-3 flex-1 text-sm text-slate-600">{excerpt(a.content)}{a.content.length > 140 ? '…' : ''}</p>
+                      <div className="mb-3 flex flex-wrap gap-1.5">
+                        {a.tags.map((t) => <TagChip key={t} name={t} />)}
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-slate-500">
+                        <span>{catName(a.categoryId)}</span>
+                        <span>v{a.version} · {fmt(a.updatedAt)}</span>
+                      </div>
+                    </a>
+                  ))}
+                </div>
+              )}
+              <Pagination page={data.page} totalPages={data.totalPages} onChange={setPage} />
+            </>
+          )}
+        </div>
+      );
+    }
+
+    /* Экран: Просмотр статьи */
+
+    function ArticleView({ id }) {
+      const { isEditor } = useAuth();
+      const flash = useFlash();
+      const ref = useRef_();
+      const [a, setA] = useState(null);
+      const [error, setError] = useState('');
+      const [tagInput, setTagInput] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        let alive = true;
+        setA(null); setError('');
+        api('/api/articles/' + id)
+          .then((d) => { if (alive) { setA(d); setTagInput(d.tags.join(', ')); } })
+          .catch((e) => { if (alive) setError(e.message); });
+        return () => { alive = false; };
+      }, [id]);
+
+      const remove = async () => {
+        if (!confirm('Удалить статью «' + a.title + '»? Статья будет скрыта из списка (мягкое удаление).')) return;
+        setBusy(true);
+        try {
+          await api('/api/articles/' + id, { method: 'DELETE' });
+          flash('ok', 'Статья удалена');
+          go('#/articles');
+        } catch (e) {
+          flash('error', e.message);
+          setBusy(false);
+        }
+      };
+
+      const saveTags = async () => {
+        setBusy(true);
+        try {
+          const res = await api('/api/articles/' + id + '/tags', { method: 'PUT', body: { tags: parseTags(tagInput) } });
+          setA(res); setTagInput(res.tags.join(', '));
+          ref.reload();
+          flash('ok', 'Теги обновлены');
+        } catch (e) {
+          flash('error', e.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      if (error) return <div><ErrorBox>{error}</ErrorBox><a href="#/articles" className="mt-4 inline-block text-indigo-600 hover:underline">← К списку</a></div>;
+      if (!a) return <Spinner />;
+      const cat = ref.categories.find((c) => c.id === a.categoryId);
+
+      return (
+        <div>
+          <a href="#/articles" className="mb-4 inline-block text-sm text-indigo-600 hover:underline">← К списку статей</a>
+          <div className={card + ' p-5 sm:p-8'}>
+            <div className="mb-3 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <h1 className="break-words text-2xl font-bold text-slate-900 sm:text-3xl">{a.title}</h1>
+              <StatusBadge status={a.status} />
+            </div>
+            <div className="mb-4 flex flex-wrap gap-x-4 gap-y-1 text-sm text-slate-500">
+              <span>Категория: {cat ? cat.name : '#' + a.categoryId}</span>
+              <span>Версия: {a.version}</span>
+              <span>Автор (ID): {a.authorId}</span>
+              <span>Обновлено: {fmt(a.updatedAt)}</span>
+              <span title="Номер для контроля конфликтов правок">rowVersion: {a.rowVersion}</span>
+            </div>
+            <div className="mb-5 flex flex-wrap gap-1.5">
+              {a.tags.length === 0 ? <span className="text-sm text-slate-400">Без тегов</span> : a.tags.map((t) => <TagChip key={t} name={t} />)}
+            </div>
+
+            <div className="mb-6 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+              <a href={'#/articles/' + id + '/versions'} className={btnGhost}>🕘 История версий</a>
+              {isEditor && <a href={'#/articles/' + id + '/edit'} className={btnPrimary}>✏️ Редактировать</a>}
+              {isEditor && <button className={btnDanger} onClick={remove} disabled={busy}>Удалить</button>}
+            </div>
+
+            <hr className="mb-4 border-slate-200" />
+            <Markdown text={a.content} />
+
+            {isEditor && (
+              <div className="mt-8 rounded-lg bg-slate-50 p-4">
+                <span className="mb-2 block text-sm font-medium text-slate-700">Быстрое изменение тегов (через запятую)</span>
+                <div className="flex flex-col gap-2 sm:flex-row">
+                  <input className={inputCls} value={tagInput} onChange={(e) => setTagInput(e.target.value)} />
+                  <button className={btnGhost} onClick={saveTags} disabled={busy}>Сохранить теги</button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    /* Экран: Создание и редактирование */
+
+    function ArticleForm({ id }) {
+      const isEdit = id != null;
+      const { isEditor } = useAuth();
+      const flash = useFlash();
+      const ref = useRef_();
+      const [form, setForm] = useState({ title: '', content: '', categoryId: '', tags: '', status: 'PUBLISHED', changeComment: '' });
+      const [rowVersion, setRowVersion] = useState(null);
+      const [loading, setLoading] = useState(isEdit);
+      const [saving, setSaving] = useState(false);
+      const [errors, setErrors] = useState({});
+      const [formError, setFormError] = useState('');
+      const [conflict, setConflict] = useState(null);
+      const [preview, setPreview] = useState(false);
+      const [loadError, setLoadError] = useState('');
+
+      const fillFrom = (d) => setForm({
+        title: d.title, content: d.content, categoryId: String(d.categoryId),
+        tags: d.tags.join(', '), status: d.status, changeComment: '',
+      });
+
+      useEffect(() => {
+        if (!isEdit) return;
+        let alive = true;
+        api('/api/articles/' + id)
+          .then((d) => { if (alive) { fillFrom(d); setRowVersion(d.rowVersion); } })
+          .catch((e) => { if (alive) setLoadError(e.message); })
+          .finally(() => { if (alive) setLoading(false); });
+        return () => { alive = false; };
+      }, [id]);
+
+      const set = (k) => (e) => setForm({ ...form, [k]: e.target.value });
+
+      const validate = () => {
+        const er = {};
+        const t = form.title.trim();
+        if (t.length < 3 || t.length > 200) er.title = 'Заголовок: от 3 до 200 символов';
+        if (!form.content.trim()) er.content = 'Текст статьи обязателен';
+        if (!form.categoryId) er.categoryId = 'Выберите категорию';
+        if (form.changeComment.length > 500) er.changeComment = 'Не более 500 символов';
+        return er;
+      };
+
+      const submit = async (e) => {
+        e.preventDefault();
+        setFormError(''); setConflict(null);
+        const er = validate();
+        setErrors(er);
+        if (Object.keys(er).length) return;
+
+        const body = {
+          title: form.title.trim(),
+          content: form.content,
+          categoryId: Number(form.categoryId),
+          tags: parseTags(form.tags),
+          status: form.status,
+          changeComment: form.changeComment.trim() || null,
+        };
+        if (isEdit) body.rowVersion = rowVersion;
+
+        setSaving(true);
+        try {
+          const res = await api(isEdit ? '/api/articles/' + id : '/api/articles', { method: isEdit ? 'PUT' : 'POST', body });
+          ref.reload();
+          flash('ok', isEdit ? 'Сохранена версия ' + res.version : 'Статья создана');
+          go('#/articles/' + res.id);
+        } catch (err) {
+          if (err.status === 409 && isEdit) {
+            // Конфликт версий: подгружаем актуальное состояние, чтобы пользователь мог выбрать действие
+            setFormError(err.message);
+            try { setConflict(await api('/api/articles/' + id)); } catch (e2) { /* ошибка покажется ниже */ }
+          } else {
+            setFormError(err.message);
+            if (err.details) setErrors(err.details);
+          }
+        } finally {
+          setSaving(false);
+        }
+      };
+
+      const takeLatest = () => { fillFrom(conflict); setRowVersion(conflict.rowVersion); setConflict(null); setFormError(''); };
+      const keepMine = () => {
+        setRowVersion(conflict.rowVersion); setConflict(null); setFormError('');
+        flash('info', 'Номер версии обновлён. Нажмите «Сохранить», чтобы записать ваш вариант поверх чужих правок.');
+      };
+
+      if (!isEditor) return <ErrorBox>Недостаточно прав: создавать и редактировать статьи могут роли ADMIN и EDITOR.</ErrorBox>;
+      if (loadError) return <ErrorBox>{loadError}</ErrorBox>;
+      if (loading) return <Spinner />;
+
+      return (
+        <form onSubmit={submit} className="space-y-4">
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <h1 className="text-2xl font-bold text-slate-900">{isEdit ? 'Редактирование статьи' : 'Новая статья'}</h1>
+            {isEdit && <span className="text-sm text-slate-500">rowVersion: {rowVersion}</span>}
+          </div>
+
+          {formError && <ErrorBox>{formError}</ErrorBox>}
+
+          {conflict && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900">
+              <p className="font-semibold">⚠ Конфликт версий (409)</p>
+              <p className="mt-1">
+                Пока вы редактировали, статью сохранил кто-то другой. Актуальная версия на сервере: v{conflict.version},
+                обновлена {fmt(conflict.updatedAt)}, rowVersion {conflict.rowVersion}.
+              </p>
+              <div className="mt-3 flex flex-col gap-2 sm:flex-row">
+                <button type="button" className={btnGhost} onClick={takeLatest}>Загрузить актуальную версию (мои правки будут потеряны)</button>
+                <button type="button" className={btnGhost} onClick={keepMine}>Оставить мой текст и обновить rowVersion</button>
+              </div>
+            </div>
+          )}
+
+          <div className={card + ' space-y-4 p-4 sm:p-6'}>
+            <Field label="Заголовок" error={errors.title}>
+              <input className={inputCls} value={form.title} onChange={set('title')} maxLength={200} />
+            </Field>
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+              <Field label="Категория" error={errors.categoryId}>
+                <select className={inputCls} value={form.categoryId} onChange={set('categoryId')}>
+                  <option value="">— выберите —</option>
+                  {ref.categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+                </select>
+              </Field>
+              <Field label="Статус">
+                <select className={inputCls} value={form.status} onChange={set('status')}>
+                  <option value="PUBLISHED">Опубликована</option>
+                  <option value="DRAFT">Черновик</option>
+                  <option value="ARCHIVED">Архив</option>
+                </select>
+              </Field>
+              <Field label="Теги (через запятую)">
+                <input className={inputCls} value={form.tags} onChange={set('tags')} placeholder="docker, kotlin" />
+              </Field>
+            </div>
+
+            <div>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-sm font-medium text-slate-700">Текст (Markdown)</span>
+                <button type="button" className="text-sm text-indigo-600 hover:underline lg:hidden" onClick={() => setPreview(!preview)}>
+                  {preview ? 'Редактор' : 'Предпросмотр'}
+                </button>
+              </div>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <div className={preview ? 'hidden lg:block' : ''}>
+                  <textarea className={inputCls + ' h-72 font-mono'} value={form.content} onChange={set('content')} />
+                  {errors.content && <span className="mt-1 block text-xs text-red-600">{errors.content}</span>}
+                </div>
+                <div className={(preview ? '' : 'hidden lg:block') + ' h-72 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-3'}>
+                  {form.content.trim() ? <Markdown text={form.content} /> : <span className="text-sm text-slate-400">Предпросмотр появится здесь</span>}
+                </div>
+              </div>
+            </div>
+
+            <Field label={isEdit ? 'Комментарий к правке' : 'Комментарий к первой версии (необязательно)'} error={errors.changeComment}>
+              <input className={inputCls} value={form.changeComment} onChange={set('changeComment')} maxLength={500} />
+            </Field>
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <button className={btnPrimary} disabled={saving}>{saving ? 'Сохраняем…' : 'Сохранить'}</button>
+            <a href={isEdit ? '#/articles/' + id : '#/articles'} className={btnGhost}>Отмена</a>
+          </div>
+        </form>
+      );
+    }
+
+    /* Экран: История версий */
+
+    function Versions({ id }) {
+      const { isEditor } = useAuth();
+      const flash = useFlash();
+      const [title, setTitle] = useState('');
+      const [versions, setVersions] = useState(null);
+      const [error, setError] = useState('');
+      const [open, setOpen] = useState(null); // { no, data }
+      const [busy, setBusy] = useState(false);
+
+      useEffect(() => {
+        let alive = true;
+        Promise.all([api('/api/articles/' + id), api('/api/articles/' + id + '/versions')])
+          .then(([a, v]) => { if (alive) { setTitle(a.title); setVersions(v); } })
+          .catch((e) => { if (alive) setError(e.message); });
+        return () => { alive = false; };
+      }, [id]);
+
+      const show = async (no) => {
+        if (open && open.no === no) { setOpen(null); return; }
+        try {
+          const data = await api('/api/articles/' + id + '/versions/' + no);
+          setOpen({ no, data });
+        } catch (e) { flash('error', e.message); }
+      };
+
+      const restore = async (no) => {
+        if (!confirm('Откатить статью к версии ' + no + '? Будет создана новая версия, старые сохранятся.')) return;
+        setBusy(true);
+        try {
+          const res = await api('/api/articles/' + id + '/versions/' + no + '/restore', { method: 'POST' });
+          flash('ok', 'Откат выполнен: создана версия ' + res.version);
+          go('#/articles/' + id);
+        } catch (e) {
+          flash('error', e.message);
+          setBusy(false);
+        }
+      };
+
+      if (error) return <ErrorBox>{error}</ErrorBox>;
+      if (!versions) return <Spinner />;
+      const latest = versions.length ? versions[0].versionNo : null;
+
+      return (
+        <div>
+          <a href={'#/articles/' + id} className="mb-4 inline-block text-sm text-indigo-600 hover:underline">← К статье</a>
+          <h1 className="mb-1 text-2xl font-bold text-slate-900">История версий</h1>
+          <p className="mb-5 break-words text-slate-500">{title}</p>
+
+          <div className="space-y-3">
+            {versions.map((v) => (
+              <div key={v.versionNo} className={card + ' p-4'}>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-lg font-semibold text-slate-900">Версия {v.versionNo}</span>
+                      {v.versionNo === latest && <span className="rounded-full bg-green-100 px-2 py-0.5 text-xs font-medium text-green-800">текущая</span>}
+                      {v.restoredFromVersionNo != null && (
+                        <span className="rounded-full bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800">откат к v{v.restoredFromVersionNo}</span>
+                      )}
+                    </div>
+                    <div className="mt-1 break-words text-sm text-slate-600">{v.title}</div>
+                    <div className="mt-1 text-xs text-slate-500">
+                      {fmt(v.createdAt)} · редактор ID {v.editorId}{v.changeComment ? ' · «' + v.changeComment + '»' : ''}
+                    </div>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <button className={btnGhost} onClick={() => show(v.versionNo)}>{open && open.no === v.versionNo ? 'Скрыть' : 'Показать'}</button>
+                    {isEditor && v.versionNo !== latest && (
+                      <button className={btnPrimary} disabled={busy} onClick={() => restore(v.versionNo)}>Откатить к этой</button>
+                    )}
+                  </div>
+                </div>
+                {open && open.no === v.versionNo && (
+                  <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                    <Markdown text={open.data.content} />
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    /* Экран: Профиль */
+
+    function Profile() {
+      const [me, setMe] = useState(null);
+      const [error, setError] = useState('');
+      useEffect(() => {
+        api('/api/auth/me').then(setMe).catch((e) => setError(e.message));
+      }, []);
+      if (error) return <ErrorBox>{error}</ErrorBox>;
+      if (!me) return <Spinner />;
+      const rows = [
+        ['ID', me.id], ['Логин', me.login], ['Email', me.email],
+        ['Фамилия', me.lastName], ['Имя', me.firstName], ['Отчество', me.middleName || '—'],
+        ['Активен', me.active ? 'да' : 'нет'], ['Роли', me.roles.join(', ')],
+      ];
+      return (
+        <div className="max-w-lg">
+          <h1 className="mb-4 text-2xl font-bold text-slate-900">Профиль</h1>
+          <div className={card + ' divide-y divide-slate-100'}>
+            {rows.map(([k, v]) => (
+              <div key={k} className="flex flex-col px-4 py-3 sm:flex-row sm:justify-between">
+                <span className="text-sm text-slate-500">{k}</span>
+                <span className="break-all text-sm font-medium text-slate-900">{v}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      );
+    }
+
+    /* Экран: Администрирование */
+
+    function Admin() {
+      const { isAdmin } = useAuth();
+      const flash = useFlash();
+      const [userId, setUserId] = useState('');
+      const [roles, setRoles] = useState(['EDITOR']);
+      const [articleId, setArticleId] = useState('');
+      const [busy, setBusy] = useState(false);
+
+      const toggleRole = (r) => setRoles(roles.includes(r) ? roles.filter((x) => x !== r) : [...roles, r]);
+
+      const saveRoles = async (e) => {
+        e.preventDefault();
+        if (!userId || roles.length === 0) { flash('error', 'Укажите ID пользователя и хотя бы одну роль'); return; }
+        setBusy(true);
+        try {
+          const u = await api('/api/users/' + userId + '/roles', { method: 'PUT', body: { roles } });
+          flash('ok', 'Роли пользователя ' + u.login + ': ' + u.roles.join(', '));
+        } catch (err) { flash('error', err.message); } finally { setBusy(false); }
+      };
+
+      const undelete = async (e) => {
+        e.preventDefault();
+        if (!articleId) return;
+        setBusy(true);
+        try {
+          const a = await api('/api/admin/articles/' + articleId + '/undelete', { method: 'POST' });
+          flash('ok', 'Статья «' + a.title + '» восстановлена');
+          setArticleId('');
+        } catch (err) { flash('error', err.message); } finally { setBusy(false); }
+      };
+
+      if (!isAdmin) return <ErrorBox>Раздел доступен только роли ADMIN.</ErrorBox>;
+
+      return (
+        <div className="grid max-w-3xl grid-cols-1 gap-6 md:grid-cols-2">
+          <form onSubmit={saveRoles} className={card + ' space-y-4 p-5'}>
+            <h2 className="text-lg font-semibold">Роли пользователя</h2>
+            <Field label="ID пользователя"><input className={inputCls} type="number" min="1" value={userId} onChange={(e) => setUserId(e.target.value)} /></Field>
+            <div className="flex flex-wrap gap-4">
+              {['ADMIN', 'EDITOR', 'VIEWER'].map((r) => (
+                <label key={r} className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={roles.includes(r)} onChange={() => toggleRole(r)} /> {r}
+                </label>
+              ))}
+            </div>
+            <button className={btnPrimary} disabled={busy}>Назначить роли</button>
+          </form>
+
+          <form onSubmit={undelete} className={card + ' space-y-4 p-5'}>
+            <h2 className="text-lg font-semibold">Восстановление статьи</h2>
+            <Field label="ID удалённой статьи"><input className={inputCls} type="number" min="1" value={articleId} onChange={(e) => setArticleId(e.target.value)} /></Field>
+            <button className={btnPrimary} disabled={busy}>Восстановить</button>
+          </form>
+        </div>
+      );
+    }
+
+    /* Маршрутизация (hash) */
+
+    function useRoute() {
+      const read = () => (location.hash || '#/articles').replace(/^#/, '').split('?')[0].split('/').filter(Boolean);
+      const [parts, setParts] = useState(read());
+      useEffect(() => {
+        const h = () => { setParts(read()); window.scrollTo(0, 0); };
+        window.addEventListener('hashchange', h);
+        return () => window.removeEventListener('hashchange', h);
+      }, []);
+      return parts;
+    }
+
+    function Router({ parts }) {
+      const [a, b, c] = parts;
+      if (!a || a === 'articles') {
+        if (!b) return <ArticleList />;
+        if (b === 'new') return <ArticleForm key="new" id={null} />;
+        if (c === 'edit') return <ArticleForm key={'e' + b} id={b} />;
+        if (c === 'versions') return <Versions key={'v' + b} id={b} />;
+        return <ArticleView key={'a' + b} id={b} />;
+      }
+      if (a === 'profile') return <Profile />;
+      if (a === 'admin') return <Admin />;
+      return <ErrorBox>Страница не найдена. <a className="underline" href="#/articles">К списку статей</a></ErrorBox>;
+    }
+
+    /* Корневой компонент */
+
+    function App() {
+      const parts = useRoute();
+      const [session, setSession] = useState(() => {
+        try {
+          const u = JSON.parse(localStorage.getItem(USER_KEY));
+          return getToken() && u ? u : null;
+        } catch (e) { return null; }
+      });
+      const [flash, setFlash] = useState(null);
+      const [categories, setCategories] = useState([]);
+      const [tags, setTags] = useState([]);
+
+      const showFlash = useCallback((type, text) => setFlash({ type, text, k: Date.now() }), []);
+      useEffect(() => {
+        if (!flash) return;
+        const t = setTimeout(() => setFlash(null), 5000);
+        return () => clearTimeout(t);
+      }, [flash]);
+
+      // 401 из любого запроса: токен уже очищен в api(), здесь сбрасываем сессию и уходим на логин
+      useEffect(() => {
+        const h = () => {
+          setSession(null);
+          showFlash('error', 'Сессия истекла или токен недействителен. Войдите снова.');
+          go('#/login');
+        };
+        window.addEventListener('wiki-unauthorized', h);
+        return () => window.removeEventListener('wiki-unauthorized', h);
+      }, []);
+
+      const reload = useCallback(async () => {
+        try {
+          const [c, t] = await Promise.all([api('/api/categories'), api('/api/tags')]);
+          setCategories(c); setTags(t);
+        } catch (e) { /* 401 обработает общий обработчик */ }
+      }, []);
+      useEffect(() => { if (session) reload(); }, [session]);
+
+      const login = (data) => {
+        localStorage.setItem(TOKEN_KEY, data.token);
+        const u = { userId: data.userId, login: data.login, roles: data.roles };
+        localStorage.setItem(USER_KEY, JSON.stringify(u));
+        setSession(u);
+      };
+      const logout = () => { clearSession(); setSession(null); go('#/login'); };
+
+      const isPublic = parts[0] === 'login' || parts[0] === 'register';
+      useEffect(() => {
+        if (!session && !isPublic) go('#/login');
+        if (session && isPublic) go('#/articles');
+      }, [session, parts.join('/')]);
+
+      const flashView = flash && (
+        <div className="fixed inset-x-0 top-16 z-30 mx-auto w-[calc(100%-2rem)] max-w-md">
+          <div className={'rounded-lg px-4 py-3 text-sm shadow-lg ' +
+            (flash.type === 'ok' ? 'bg-green-600 text-white' : flash.type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-800 text-white')}>
+            {flash.text}
+          </div>
+        </div>
+      );
+
+      if (!session) {
+        return (
+          <FlashContext.Provider value={showFlash}>
+            {flashView}
+            {parts[0] === 'register' ? <RegisterPage /> : <LoginPage onLogin={login} />}
+          </FlashContext.Provider>
+        );
+      }
+
+      const roles = session.roles || [];
+      const auth = {
+        user: session, logout,
+        isAdmin: roles.includes('ADMIN'),
+        isEditor: roles.includes('ADMIN') || roles.includes('EDITOR'),
+      };
+
+      return (
+        <AuthContext.Provider value={auth}>
+          <FlashContext.Provider value={showFlash}>
+            <RefContext.Provider value={{ categories, tags, reload }}>
+              <Header routeKey={parts.join('/')} />
+              {flashView}
+              <main className="mx-auto max-w-6xl px-4 py-6">
+                <Router parts={parts} />
+              </main>
+            </RefContext.Provider>
+          </FlashContext.Provider>
+        </AuthContext.Provider>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+  </script>
+</body>
+</html>
